@@ -70,6 +70,29 @@ function createGatewayServiceControllerSpec(): GatewayDaemonLaunchSpec {
 }
 
 /**
+ * 在开启 Windows 登录自动启动时, 静默校准本地自启引导脚本与启动器。
+ *
+ * 全程吞掉非致命异常, 确保不阻塞 Pi TUI 启动及 `/wx start`、`/wx restart` 命令流程。
+ *
+ * @param store Hub 全局配置存储。
+ * @returns 校准检查完成后正常结束。
+ */
+async function syncWindowsLogonAutoStartIfEnabled(store: ConfigurationStore): Promise<void> {
+  if (process.platform !== "win32") {
+    return;
+  }
+  try {
+    const snapshot = await store.load();
+    if (!snapshot.exists || !snapshot.config.autoStartOnWindowsLogon) {
+      return;
+    }
+    const autoStartManager = new WindowsLogonAutoStartManager(createGatewayServiceControllerSpec());
+    await autoStartManager.syncLauncherIfEnabled();
+  } catch {
+  }
+}
+
+/**
  * 更新 Windows 用户登录自动启动项与 Hub 配置, 失败时尽量回滚外部启动项。
  *
  * @param store Hub 全局配置存储。
@@ -269,7 +292,15 @@ function isBroadAuthorizationRoot(directory: string): boolean {
 export default function registerWechatSessionHub(pi: ExtensionAPI): void {
   const store = createDefaultConfigurationStore();
   const projectService = new ProjectService(store);
+  let autoStartSynced = false;
   registerUiWorkerBridgeHooks(pi, projectService, getManagerDataDirectory());
+  pi.on("session_start", (_event, sessionContext) => {
+    if (sessionContext.mode !== "tui" || autoStartSynced) {
+      return;
+    }
+    autoStartSynced = true;
+    void syncWindowsLogonAutoStartIfEnabled(store);
+  });
   // 随包注册 wx_notify 工具: 任何安装本包的 Pi 会话都能直接发微信通知。
   registerWechatNotifyTool(pi);
   const handleWechatManagerCommand = async (
@@ -494,6 +525,7 @@ export default function registerWechatSessionHub(pi: ExtensionAPI): void {
           }
         }
         ctx.ui.notify("正在启动后台微信连接, 请稍候...", "info");
+        await syncWindowsLogonAutoStartIfEnabled(store);
         const status = await serviceController.start();
         if (initializedProject && ctx.mode === "tui") {
           try {
@@ -541,6 +573,7 @@ export default function registerWechatSessionHub(pi: ExtensionAPI): void {
       }
       if (command.action === "restart") {
         ctx.ui.notify("正在重启后台微信连接, 等待新服务就绪...", "info");
+        await syncWindowsLogonAutoStartIfEnabled(store);
         const status = await serviceController.restart();
         const lifecycleNotice = formatGatewayLifecycleResult("restart", status);
         ctx.ui.notify(lifecycleNotice.message, lifecycleNotice.level);
