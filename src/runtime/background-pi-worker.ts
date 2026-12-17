@@ -49,7 +49,7 @@ export class BackgroundPiWorker extends EventEmitter {
   readonly info: BackgroundPiSessionInfo;
   readonly client: PiRpcClient;
   private currentState: WorkerState = "idle";
-  private readonly turnTimeoutMs: number;
+  private readonly turnTimeoutMs: number | undefined;
   private readonly shutdownTimeoutMs: number;
 
   /**
@@ -63,7 +63,7 @@ export class BackgroundPiWorker extends EventEmitter {
   private constructor(
     client: PiRpcClient,
     info: BackgroundPiSessionInfo,
-    turnTimeoutMs: number,
+    turnTimeoutMs: number | undefined,
     shutdownTimeoutMs: number,
   ) {
     super();
@@ -150,7 +150,7 @@ export class BackgroundPiWorker extends EventEmitter {
       return new BackgroundPiWorker(
         client,
         info,
-        options.turnTimeoutMs ?? 15 * 60 * 1000,
+        options.turnTimeoutMs,
         options.shutdownTimeoutMs ?? 5000,
       );
     } catch (error) {

@@ -70,7 +70,7 @@ export class UiWorkerIpcConnection extends EventEmitter {
    * @returns UI worker 响应数据。
    * @throws {UiWorkerIpcError} worker 断开或请求超时时抛出。
    */
-  request(method: string, params: Record<string, unknown>, timeoutMs = 15 * 60 * 1000): Promise<unknown> {
+  request(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     return this.peer.request(method, params, timeoutMs);
   }
 
@@ -679,7 +679,7 @@ class JsonLinePeer extends EventEmitter {
   private readonly requests = new Map<string, {
     resolve: (value: unknown) => void;
     reject: (error: Error) => void;
-    timer: NodeJS.Timeout;
+    timer?: NodeJS.Timeout;
   }>();
   private requestHandler?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
 
@@ -792,19 +792,24 @@ class JsonLinePeer extends EventEmitter {
    * @param timeoutMs 等待时限。
    * @returns response data。
    */
-  request(method: string, params: Record<string, unknown>, timeoutMs = 15000): Promise<unknown> {
+  request(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     const requestId = randomUUID();
     return new Promise<unknown>((resolveRequest, rejectRequest) => {
-      const timer = setTimeout(() => {
-        this.requests.delete(requestId);
-        rejectRequest(new UiWorkerIpcError("request_timeout", `UI worker IPC ${method} 请求超时。`));
-      }, timeoutMs);
-      timer.unref();
+      let timer: NodeJS.Timeout | undefined;
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          this.requests.delete(requestId);
+          rejectRequest(new UiWorkerIpcError("request_timeout", `UI worker IPC ${method} 请求超时。`));
+        }, timeoutMs);
+        timer.unref();
+      }
       this.requests.set(requestId, { resolve: resolveRequest, reject: rejectRequest, timer });
       try {
         this.send({ kind: "request", requestId, method, params });
       } catch (error) {
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+        }
         this.requests.delete(requestId);
         rejectRequest(error instanceof Error ? error : new Error("IPC 发送失败。"));
       }
@@ -890,7 +895,9 @@ class JsonLinePeer extends EventEmitter {
       const pending = this.requests.get(frame.requestId);
       if (pending) {
         this.requests.delete(frame.requestId);
-        clearTimeout(pending.timer);
+        if (pending.timer) {
+          clearTimeout(pending.timer);
+        }
         if (frame.success === true) {
           pending.resolve(frame.data);
         } else {
@@ -970,7 +977,9 @@ class JsonLinePeer extends EventEmitter {
     this.closed = true;
     const error = new UiWorkerIpcError("worker_disconnected", "UI worker IPC connection 已断开。 ");
     for (const pending of this.requests.values()) {
-      clearTimeout(pending.timer);
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+      }
       pending.reject(error);
     }
     this.requests.clear();

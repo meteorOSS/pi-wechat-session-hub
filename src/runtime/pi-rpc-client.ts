@@ -201,13 +201,16 @@ export class PiRpcClient extends EventEmitter {
    */
   waitForEvent<T extends PiRpcRecord>(
     eventType: string,
-    timeoutMs: number,
+    timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<T> {
     return new Promise<T>((resolveEvent, rejectEvent) => {
       let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
       const cleanup = (): void => {
-        clearTimeout(timeout);
+        if (timeout) {
+          clearTimeout(timeout);
+        }
         this.off(eventType, onEvent);
         signal?.removeEventListener("abort", onAbort);
       };
@@ -221,11 +224,13 @@ export class PiRpcClient extends EventEmitter {
       };
       const onEvent = (event: T): void => finish(() => resolveEvent(event));
       const onAbort = (): void => finish(() => rejectEvent(new PiRpcError("等待 Pi RPC 事件已取消。")));
-      const timeout = setTimeout(
-        () => finish(() => rejectEvent(new PiRpcError(`等待 Pi RPC 事件超时: ${eventType}`))),
-        timeoutMs,
-      );
-      timeout.unref();
+      if (timeoutMs !== undefined) {
+        timeout = setTimeout(
+          () => finish(() => rejectEvent(new PiRpcError(`等待 Pi RPC 事件超时: ${eventType}`))),
+          timeoutMs,
+        );
+        timeout.unref();
+      }
       if (signal?.aborted) {
         onAbort();
         return;

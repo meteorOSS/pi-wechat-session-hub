@@ -34,6 +34,9 @@ import {
 
 export type InboundGatewayMessage = GatewayInboundMessage;
 
+/** 长时间任务提示的等待时间。该提示不取消 Pi turn。 */
+const LONG_RUNNING_NOTICE_MS = 60 * 60 * 1000;
+
 export interface GatewayReceiveResult {
   messageId: string;
   state: string;
@@ -103,6 +106,7 @@ export class GatewayCommandRouter {
   private readonly processingIndicator?: GatewayProcessingIndicator;
   private readonly notificationService?: NotificationService;
   private readonly uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
+  private readonly longRunningNoticeMs: number;
 
   /**
    * 创建 Gateway 命令路由器。
@@ -120,6 +124,7 @@ export class GatewayCommandRouter {
     processingIndicator?: GatewayProcessingIndicator;
     notificationService?: NotificationService;
     uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
+    longRunningNoticeMs?: number;
   }) {
     this.configStore = options.configStore;
     this.projectService = options.projectService;
@@ -131,6 +136,7 @@ export class GatewayCommandRouter {
     this.processingIndicator = options.processingIndicator;
     this.notificationService = options.notificationService;
     this.uiModeCapability = options.uiModeCapability;
+    this.longRunningNoticeMs = options.longRunningNoticeMs ?? LONG_RUNNING_NOTICE_MS;
     this.queue.setSkippedNotifier((routeId, item) =>
       this.notifySkippedItem(routeId, item),
     );
@@ -324,6 +330,12 @@ export class GatewayCommandRouter {
   private createProcessor(routeId: string, config: ManagerConfiguration): QueueProcessor {
     return async (item) => {
       this.processingIndicator?.start(item.messageId, item.replyContext);
+      let processingFinished = false;
+      const longRunningNoticeTimer = setTimeout(() => {
+        if (!processingFinished) {
+          void this.notifyLongRunningItem(routeId, item);
+        }
+      }, this.longRunningNoticeMs);
       try {
         const reply = await this.processQueueItem(routeId, item, config);
         if (this.replySink) {
@@ -336,9 +348,34 @@ export class GatewayCommandRouter {
         }
         return reply;
       } finally {
+        processingFinished = true;
+        clearTimeout(longRunningNoticeTimer);
         this.processingIndicator?.stop(item.messageId);
       }
     };
+  }
+
+  /**
+   * 向仍在执行的长任务发送一次进度提示。
+   *
+   * @param routeId 微信 route ID。
+   * @param item 正在处理的 queue 项。
+   * @returns 提示投递完成或失败后结束, 不影响原任务。
+   */
+  private async notifyLongRunningItem(routeId: string, item: DurableQueueItem): Promise<void> {
+    if (!this.replySink) {
+      return;
+    }
+    try {
+      await this.replySink(
+        routeId,
+        `${item.messageId}:progress`,
+        "⏳ 任务执行时间较长, Pi 仍在处理中。任务完成后会继续发送最终结果。",
+        item.replyContext,
+      );
+    } catch {
+      // 进度提示失败不影响 Pi turn 和最终回复。
+    }
   }
 
   /**

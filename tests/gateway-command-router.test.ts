@@ -211,6 +211,120 @@ test("Gateway router 串行处理命令和 prompt, 并维护 route 与 session o
   }
 });
 
+test("长任务超过提醒时间后仍等待 Pi 最终结果并完成原队列项", async () => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-long-running-notice-"));
+  const projectRoot = join(temporaryDirectory, "projects");
+  const projectPath = join(projectRoot, "demo");
+  const sessionFile = join(projectPath, "long-running-session.jsonl");
+  const managerDirectory = join(temporaryDirectory, "manager-data");
+  await mkdir(projectPath, { recursive: true });
+  await writeFile(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "long-running-session", cwd: projectPath })}\\n`, "utf8");
+
+  const configStore = new ConfigurationStore(join(temporaryDirectory, "manager.json"));
+  await configStore.update((config) => ({
+    ...config,
+    allowedProjectRoots: [projectRoot],
+    wechat: { ...config.wechat, authorizedUserId: "wx-long-running" },
+  }));
+  const projectService = new ProjectService(configStore);
+  const lease = await GatewayLease.acquire(managerDirectory);
+  const registry = new ManagerRegistry(managerDirectory, lease);
+  const queue = new DurableMessageQueue(managerDirectory, lease);
+  const now = new Date().toISOString();
+  const session = await registry.upsertSession({
+    sessionId: "long-running-session",
+    sessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    mode: "background",
+    state: "active",
+    lastActivityAt: now,
+  });
+  await registry.upsertInstance({
+    instanceId: "long-running-owner",
+    pid: process.pid,
+    processBirthId: `${process.pid}:long-running-test`,
+    sessionId: session.sessionId,
+    sessionFile,
+    cwd: projectPath,
+    projectAlias: "demo",
+    mode: "background",
+    state: "idle",
+    heartbeatAt: now,
+  });
+  await registry.setRoute("wx-long-running", {
+    sessionId: session.sessionId,
+    workerInstanceId: "long-running-owner",
+    generation: 1,
+    updatedAt: now,
+  });
+
+  let resolvePrompt!: (reply: string) => void;
+  const finalPrompt = new Promise<string>((resolveReply) => {
+    resolvePrompt = resolveReply;
+  });
+  let resolveProgressNotice!: () => void;
+  const progressNoticeSent = new Promise<void>((resolveNotice) => {
+    resolveProgressNotice = resolveNotice;
+  });
+  let resolveFinalReply!: () => void;
+  const finalReplySent = new Promise<void>((resolveReply) => {
+    resolveFinalReply = resolveReply;
+  });
+  const sentReplies: Array<{ messageId: string; text: string; replyContext?: IlinkReplyContext }> = [];
+  const router = new GatewayCommandRouter({
+    configStore,
+    projectService,
+    workerManager: {
+      prompt: async () => finalPrompt,
+    } as unknown as GatewayWorkerService,
+    registry,
+    queue,
+    lease,
+    longRunningNoticeMs: 25,
+    replySink: async (_routeId, messageId, text, replyContext) => {
+      sentReplies.push({ messageId, text, replyContext });
+      if (messageId === "wx-long-running-1:progress") {
+        resolveProgressNotice();
+      }
+      if (messageId === "wx-long-running-1") {
+        resolveFinalReply();
+      }
+    },
+  });
+
+  try {
+    const accepted = await router.acceptInbound({
+      messageId: "wx-long-running-1",
+      senderId: "wx-long-running",
+      text: "执行一个长任务",
+      replyContext: { recipientId: "wx-long-running", contextToken: "long-running-context" },
+    });
+    assert.equal(accepted.state, "queued");
+    await progressNoticeSent;
+
+    const progressNotice = sentReplies.find((reply) => reply.messageId === "wx-long-running-1:progress");
+    assert.ok(progressNotice, "超过提醒阈值后应发送进度提示");
+    assert.match(progressNotice.text, /仍在处理中/);
+    assert.equal(progressNotice.replyContext?.contextToken, "long-running-context");
+    assert.equal((await queue.list("wx-long-running")).find((item) => item.messageId === "wx-long-running-1")?.state, "processing");
+    assert.equal(sentReplies.some((reply) => reply.messageId === "wx-long-running-1"), false);
+
+    resolvePrompt("Pi 最终完成结果");
+    await finalReplySent;
+    await queue.waitForIdle();
+
+    const finalReply = sentReplies.find((reply) => reply.messageId === "wx-long-running-1");
+    assert.ok(finalReply, "Pi 最终完成后应补发原任务结果");
+    assert.equal(finalReply.text, "Pi 最终完成结果");
+    assert.equal(finalReply.replyContext?.contextToken, "long-running-context");
+    assert.deepEqual(await queue.list("wx-long-running"), []);
+  } finally {
+    await lease.release();
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
 test("恢复目标的 agent 正在运行时只确认切换, 不回传旧回复", async () => {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), "pi-wechat-resume-running-"));
   const projectRoot = join(temporaryDirectory, "projects");
