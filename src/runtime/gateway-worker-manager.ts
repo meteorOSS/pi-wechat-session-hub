@@ -1,3 +1,4 @@
+import type { PromptMedia } from "../gateway/inbound-images.ts";
 import type { RuntimeMode } from "../config/types.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
@@ -10,7 +11,7 @@ import { UiWorkerManager } from "./ui-worker-manager.ts";
 export interface GatewayWorkerService {
   startNew(projectAlias: string, name?: string, mode?: RuntimeMode): Promise<SessionIndexRecord>;
   resume(sessionId: string, mode?: RuntimeMode): Promise<SessionIndexRecord>;
-  prompt(sessionId: string, message: string, instanceId?: string): Promise<string>;
+  prompt(sessionId: string, message: string, instanceId?: string, media?: PromptMedia): Promise<string>;
   stop(sessionId: string, abortRunning?: boolean, instanceId?: string): Promise<void>;
   getAvailableOwner?(sessionId: string, preferredInstanceId?: string): Promise<WorkerInstanceRecord | undefined>;
   stopAll(): Promise<void>;
@@ -84,7 +85,7 @@ export class GatewayWorkerManager implements GatewayWorkerService {
    * @param instanceId 可选的指定路由 Pi runtime 实例 ID。
    * @returns 最终 assistant 回复文本。
    */
-  async prompt(sessionId: string, message: string, instanceId?: string): Promise<string> {
+  async prompt(sessionId: string, message: string, instanceId?: string, media?: PromptMedia): Promise<string> {
     const owner = await this.getAvailableOwner(sessionId, instanceId);
     if (!owner) {
       throw new BackgroundWorkerManagerError(
@@ -93,8 +94,8 @@ export class GatewayWorkerManager implements GatewayWorkerService {
       );
     }
     return owner.mode === "ui"
-      ? this.ui.prompt(sessionId, message, owner.instanceId)
-      : this.background.prompt(sessionId, message);
+      ? this.ui.prompt(sessionId, message, owner.instanceId, media)
+      : this.background.prompt(sessionId, message, owner.instanceId, media);
   }
 
   /**

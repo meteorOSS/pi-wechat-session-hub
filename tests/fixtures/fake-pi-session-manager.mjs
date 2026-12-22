@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 let inputBuffer = "";
 const arguments_ = process.argv.slice(2);
@@ -63,6 +63,18 @@ async function handle(command) {
   }
 
   if (command.type === "prompt") {
+    const imageNotice = command.images?.length
+      ? ` [收到 ${command.images.filter((image) => image.type === "image" && image.mimeType === "image/png" &&
+          Buffer.from(image.data, "base64").subarray(0, 8).toString("hex") === "89504e470d0a1a0a").length} 张 PNG]`
+      : "";
+    const attachmentLines = command.message.split("\n").filter((line) => line.startsWith("附件：{"));
+    const attachments = await Promise.all(attachmentLines.map(async (line) => {
+      const entry = JSON.parse(line.slice("附件：".length));
+      const payload = entry.path ? await readFile(entry.path, "utf8") : undefined;
+      return [entry.type, entry.name, entry.path && basename(entry.path), payload, entry.transcript].filter(Boolean).join(":");
+    }));
+    const text = attachments.length ? command.message.split("\n\n[微信附件：", 1)[0] : command.message;
+    const attachmentNotice = attachments.length ? ` [附件 ${attachments.join(" | ")}]` : "";
     await mkdir(dirname(sessionFile), { recursive: true });
     await writeFile(
       sessionFile,
@@ -80,7 +92,7 @@ async function handle(command) {
       type: "message_end",
       message: {
         role: "assistant",
-        content: [{ type: "text", text: `测试回复: ${command.message}` }],
+        content: [{ type: "text", text: `测试回复: ${text}${imageNotice}${attachmentNotice}` }],
       },
     });
     send({ type: "agent_settled" });

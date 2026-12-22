@@ -1,3 +1,4 @@
+import { createCipheriv } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +11,10 @@ import { IlinkApiClient, IlinkApiError } from "../src/gateway/wechat-ilink/api-c
 import { IlinkChannelAdapter } from "../src/gateway/wechat-ilink/channel-adapter.ts";
 import { IlinkTypingIndicator, type IlinkTypingApi } from "../src/gateway/wechat-ilink/typing-indicator.ts";
 import { IlinkCursorStore } from "../src/gateway/wechat-ilink/cursor-store.ts";
+import { IlinkMediaDownloader } from "../src/gateway/wechat-ilink/media-download.ts";
+import { readIlinkAttachment } from "../src/gateway/wechat-ilink/media-reference.ts";
+import { MAX_IMAGE_BYTES } from "../src/gateway/inbound-images.ts";
+import { TEST_PNG } from "./fixtures/test-png.ts";
 
 /**
  * 创建隔离的 iLink 测试目录。
@@ -265,4 +270,59 @@ test("iLink pollOnce 将文本与 context_token 送入 Gateway, 并在入队后�
     await lease.release();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("iLink 下载器按官方密钥格式读取图片，不携带凭证且拒绝重定向", async () => {
+  const key = Buffer.alloc(16, 42);
+  const cipher = createCipheriv("aes-128-ecb", key, null);
+  const encrypted = Buffer.concat([cipher.update(TEST_PNG), cipher.final()]);
+  const downloader = new IlinkMediaDownloader(async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://novac2c.cdn.weixin.qq.com");
+    assert.equal(url.searchParams.get("encrypted_query_param"), "test&参数");
+    assert.equal(init?.method, "GET");
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).has("authorization"), false);
+    return new Response(Uint8Array.from(encrypted), { headers: { "content-type": "application/octet-stream" } });
+  });
+  for (const encoding of [key.toString("hex"), key.toString("base64"), Buffer.from(key.toString("hex")).toString("base64")]) {
+    assert.deepEqual(await downloader.download({ kind: "image", media: { query: "test&参数", key: encoding } }, MAX_IMAGE_BYTES), TEST_PNG);
+  }
+});
+
+test("iLink 下载器拒绝其他域名、文件头和超过大小限制的流", async () => {
+  let requests = 0;
+  const forbidden = new IlinkMediaDownloader(async () => {
+    requests += 1;
+    return new Response("unexpected");
+  });
+  for (const url of ["http://novac2c.cdn.weixin.qq.com/c2c/download", "https://novac2c.cdn.weixin.qq.com.example.test/p", "https://127.0.0.1/p"]) {
+    await assert.rejects(forbidden.download({ kind: "image", media: { url } }, MAX_IMAGE_BYTES), /附件无法读取/);
+  }
+  await assert.rejects(forbidden.download({ kind: "file", media: { query: "no-key" } }, 1024), /附件无法读取/);
+  assert.equal(requests, 0);
+  const nonImage = new IlinkMediaDownloader(async () => new Response("<svg/>", { headers: { "content-type": "image/png" } }));
+  await assert.rejects(nonImage.download({ kind: "image", media: { query: "not-png" } }, MAX_IMAGE_BYTES), /附件无法读取/);
+  const oversized = new IlinkMediaDownloader(async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(MAX_IMAGE_BYTES + 17));
+      controller.close();
+    },
+  })));
+  await assert.rejects(oversized.download({ kind: "image", media: { query: "too-large" } }, MAX_IMAGE_BYTES), /附件无法读取/);
+});
+
+test("iLink 标准化语音转写和其他媒体，忽略原始路径、未知类型和缺少密钥的引用", () => {
+  const media = { encrypt_query_param: "ref", aes_key: Buffer.alloc(16, 1).toString("base64") };
+  assert.deepEqual(readIlinkAttachment({ type: 3, voice_item: { text: " 语音文字 " } }), {
+    kind: "voice", transcript: "语音文字",
+  });
+  assert.deepEqual(readIlinkAttachment({ type: 4, file_item: { media, file_name: "../目录\\示例.txt" } }), {
+    kind: "file", name: "示例.txt", media: { query: "ref", key: media.aes_key },
+  });
+  assert.deepEqual(readIlinkAttachment({ type: 5, video_item: { media } }), {
+    kind: "video", media: { query: "ref", key: media.aes_key },
+  });
+  assert.equal(readIlinkAttachment({ type: 4, file_item: { media: { encrypt_query_param: "no-key" } } }), undefined);
+  assert.equal(readIlinkAttachment({ type: 11 }), undefined);
 });

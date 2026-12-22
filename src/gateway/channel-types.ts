@@ -14,10 +14,38 @@ export interface GatewayInboundMessage {
   senderId: string;
   text: string;
   replyContext?: IlinkReplyContext;
+  attachments?: IlinkAttachment[];
+}
+
+/** CDN 下载参数，不包含附件字节。 */
+export interface IlinkMediaReference {
+  url?: string;
+  query?: string;
+  key?: string;
+}
+
+export type IlinkAttachment =
+  | { kind: "image" | "video"; media: IlinkMediaReference }
+  | { kind: "voice"; media?: IlinkMediaReference; transcript?: string; encoding?: number }
+  | { kind: "file"; media: IlinkMediaReference; name?: string };
+
+interface IlinkCdnMedia {
+  full_url?: string;
+  encrypt_query_param?: string;
+  aes_key?: string;
+}
+
+export interface IlinkMessageItem {
+  type?: number;
+  text_item?: { text?: string };
+  image_item?: { aeskey?: string; media?: IlinkCdnMedia };
+  voice_item?: { media?: IlinkCdnMedia; text?: string; encode_type?: number };
+  file_item?: { media?: IlinkCdnMedia; file_name?: string };
+  video_item?: { media?: IlinkCdnMedia };
 }
 
 /**
- * iLink getupdates 返回的单条消息及 text item 数据结构。
+ * iLink getupdates 返回的单条用户消息。
  */
 export interface IlinkTextMessage {
   message_id?: number | string;
@@ -26,12 +54,7 @@ export interface IlinkTextMessage {
   to_user_id?: string;
   message_type?: number;
   context_token?: string;
-  item_list?: Array<{
-    type?: number;
-    text_item?: {
-      text?: string;
-    };
-  }>;
+  item_list?: IlinkMessageItem[];
 }
 
 /**

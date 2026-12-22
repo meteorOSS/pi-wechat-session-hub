@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -16,6 +16,7 @@ import { ProjectService } from "../src/projects/project-service.ts";
 import { BackgroundWorkerManager } from "../src/runtime/background-worker-manager.ts";
 import { GatewayWorkerManager } from "../src/runtime/gateway-worker-manager.ts";
 import { UiWorkerManager, UiWorkerManagerError } from "../src/runtime/ui-worker-manager.ts";
+import { TEST_PNG, TEST_PNG_BASE64 } from "./fixtures/test-png.ts";
 
 interface FakeUiWorker {
   instanceId: string;
@@ -60,15 +61,17 @@ function createFakeUiWorker(
     setSessionName(name: string) {
       state.sessionName = name;
     },
-    sendUserMessage(content: string) {
+    sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0]) {
       setImmediate(() => {
         state.idle = false;
         bridge.onAgentStart();
+        const parts = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+        const message = parts.find((part) => part.type === "text")?.text ?? "";
+        const imageNotice = parts.some((part) => part.type === "image" &&
+          part.data === TEST_PNG_BASE64 && part.mimeType === "image/png") ? " [收到 PNG]" : "";
+        bridge.onMessageEnd({ message: { role: "user", content: parts } });
         bridge.onMessageEnd({
-          message: { role: "user", content: [{ type: "text", text: content }] },
-        });
-        bridge.onMessageEnd({
-          message: { role: "assistant", content: [{ type: "text", text: `UI fake reply: ${content}` }] },
+          message: { role: "assistant", content: [{ type: "text", text: `UI fake reply: ${message}${imageNotice}` }] },
         });
         state.idle = true;
         bridge.onAgentSettled();
@@ -368,6 +371,15 @@ test("UI worker 握手、Pi 原生会话切换和微信 route 目标选择", { t
     });
     assert.equal(promptResult.state, "completed");
     assert.equal(replies[0].text, "UI fake reply: hello");
+    const imagePrompt = (allowTextFallback = false) => gatewayWorkerManager.prompt(created.sessionId, "请看图", firstOwner.instanceId, {
+      images: [{ data: TEST_PNG, mimeType: "image/png" }], allowTextFallback,
+    });
+    assert.equal(await imagePrompt(), "UI fake reply: 请看图 [收到 PNG]");
+    assert.deepEqual(await readdir(join(managerDirectory, "ui-inbound-images")), []);
+    Object.assign(workers[0].context, { model: { input: ["text"] } });
+    assert.match(await imagePrompt(), /模型不支持图片输入/);
+    assert.match(await imagePrompt(true), /仅处理了文字和其他可用附件。\n\nUI fake reply: 请看图$/);
+    assert.deepEqual(await readdir(join(managerDirectory, "ui-inbound-images")), []);
 
     const switchedSessionId = "fake-ui-session-switched";
     const switchedSessionFile = join(sessionsDirectory, `${switchedSessionId}.jsonl`);

@@ -124,7 +124,8 @@ control endpoint 为 Windows named pipe 或 POSIX Unix socket. 客户端使用 `
 ## 8. 路由、队列与 iLink
 
 - 唯一 Gateway owner 持有 iLink `getupdates` 长轮询, 个人微信 sender allowlist 在持久化 queue 前检查.
-- 每个微信 route 使用 durable FIFO queue 和 `messageId` 去重. `context_token` 只随 pending queue 项持久化, 完成后删除.
+- 每个微信 route 使用 durable FIFO queue 和 `messageId` 去重。队列持久化 `context_token` 和有界的媒体引用，但不写附件字节；完成后压缩移除，仍可读取旧版图片引用。
+- 入队不等待下载。消费时仅向允许的微信 CDN 发请求，不转发 Bot 凭证，不跟随重定向。语音转写和私有临时文件引用交给 Pi；图片走 RPC `images` 或前台 IPC 的短 ID。文件不落在项目目录，本轮结束后清理，异常退出遗留文件由下次独占启动清理。
 - Queue processing 使用 iLink `getconfig` / `sendtyping` best-effort 显示“正在输入”; typing 失败不影响 Pi turn.
 - Pi turn settled 后发送一条完整最终回复. Hub 不提供 token 级微信流式回传.
 - Gateway stop 先停止 poller, 再等待活动 route drain. 如果进程非正常退出, 遗留 `processing` 项会在下次处理时被标为 `skipped` 并自动放行后续消息, 同时向微信发一条包含 messageId 的跳过提示; 需要重新执行时用 `/retry ... --confirm`.

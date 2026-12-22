@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -42,6 +42,29 @@ test("iLink reply context 仅与 pending payload 同存, 完成后从磁盘移�
     );
     assert.equal(dedupeContents.includes(replyContext.contextToken), false);
     assert.equal(dedupeContents.includes(enqueued.item.messageId), false);
+  } finally {
+    await lease.release();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("统一附件队列能继续读取上一版写入的图片引用", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-wechat-legacy-images-"));
+  const lease = await GatewayLease.acquire(directory);
+  const queue = new DurableMessageQueue(directory, lease);
+  try {
+    await queue.enqueue("route-1", "old-message", "上一版图片提示", 5);
+    const queueDirectory = join(directory, "queue");
+    const path = join(queueDirectory, (await readdir(queueDirectory)).find((name) => name.endsWith(".jsonl"))!);
+    const event = JSON.parse(await readFile(path, "utf8"));
+    const media = { query: "legacy-image", key: "legacy-test-key" };
+    await writeFile(path, `${JSON.stringify({ ...event, imageRefs: [media] })}\n`);
+    const item = (await new DurableMessageQueue(directory, lease).list("route-1"))[0];
+    assert.deepEqual(item.attachments, [{ kind: "image", media }]);
+    const claim = await queue.claimNext("route-1");
+    assert.ok(claim.kind === "claimed");
+    await queue.complete("route-1", claim.item.id);
+    assert.deepEqual(await queue.list("route-1"), []);
   } finally {
     await lease.release();
     await rm(directory, { recursive: true, force: true });

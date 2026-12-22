@@ -13,6 +13,7 @@ import {
   type UiWorkerIpcConnection,
 } from "../gateway/ui-worker-ipc.ts";
 import { isProcessAlive } from "../system/process-liveness.ts";
+import { withStagedUiImages, type PromptMedia } from "../gateway/inbound-images.ts";
 import type { UiWorkerLaunchRecord, UiWorkerRegistration } from "../gateway/ui-worker-types.ts";
 import type { PiCliInvocation } from "./pi-cli.ts";
 import type { BackgroundWorkerManager } from "./background-worker-manager.ts";
@@ -197,7 +198,7 @@ export class UiWorkerManager {
    * @returns UI Pi agent 最终 assistant 文本。
    * @throws {UiWorkerManagerError} worker 断连、忙碌或回复结构无效时抛出。
    */
-  async prompt(sessionId: string, message: string, instanceId?: string): Promise<string> {
+  async prompt(sessionId: string, message: string, instanceId?: string, media?: PromptMedia): Promise<string> {
     const snapshot = await this.options.registry.readSnapshot();
     const instance = instanceId
       ? snapshot.instances[instanceId]
@@ -220,13 +221,19 @@ export class UiWorkerManager {
       throw new UiWorkerManagerError("worker_not_found", "UI worker 尚未连接到 Gateway; 不会改用 background writer。 ");
     }
     try {
-      const response = await connection.request("prompt", { message });
+      const response = media?.images.length
+        ? await withStagedUiImages(this.options.managerDirectory, media.images, (imageIds) =>
+            connection.request("prompt_images", { message, imageIds, allowTextFallback: media.allowTextFallback === true }))
+        : await connection.request("prompt", { message });
       if (!isRecord(response) || typeof response.reply !== "string") {
         throw new UiWorkerManagerError("registry_inconsistent", "UI worker 没有返回有效的最终 assistant 文本。 ");
       }
       return response.reply;
     } catch (error) {
       if (error instanceof UiWorkerIpcError) {
+        if (media?.images.length && error.message.includes("未知 UI worker 方法")) {
+          return "当前 Pi 终端还未加载微信图片支持。请重新打开终端或 /reload 后重发图片。";
+        }
         if (error.code === "request_timeout") {
           throw new UiWorkerManagerError("worker_busy", "UI Pi turn 尚未结束; 消息保留在队列, 请检查该 tab 状态。 ");
         }

@@ -12,6 +12,9 @@ import { IlinkApiClient } from "./wechat-ilink/api-client.ts";
 import { IlinkChannelAdapter } from "./wechat-ilink/channel-adapter.ts";
 import { IlinkTypingIndicator } from "./wechat-ilink/typing-indicator.ts";
 import { IlinkCursorStore } from "./wechat-ilink/cursor-store.ts";
+import { IlinkMediaDownloader } from "./wechat-ilink/media-download.ts";
+import { InboundAttachmentService, clearInboundFiles } from "./inbound-attachments.ts";
+import { clearStagedUiImages } from "./inbound-images.ts";
 import { GatewayLease } from "../registry/gateway-lease.ts";
 import { ManagerRegistry } from "../registry/manager-registry.ts";
 import type { GatewayStatusRecord, RouteRecord, SessionIndexRecord, WorkerInstanceRecord } from "../registry/types.ts";
@@ -153,6 +156,7 @@ export class GatewayRuntime extends EventEmitter {
         config.wechat.credentialFile,
         options.credentialStoreOptions,
       ).load(config.wechat.authorizedUserId);
+      await Promise.allSettled([clearStagedUiImages(dataDirectory), clearInboundFiles(dataDirectory)]);
       registry = new ManagerRegistry(dataDirectory, lease);
       queue = new DurableMessageQueue(dataDirectory, lease);
       const invocation = options.invocation ?? resolveCurrentPiCli();
@@ -202,7 +206,10 @@ export class GatewayRuntime extends EventEmitter {
         new IlinkCursorStore(join(dataDirectory, "ilink-sync.json"), lease),
         { authorizedUserId: config.wechat.authorizedUserId },
       );
+      const downloader = new IlinkMediaDownloader(options.fetcher);
       const router = new GatewayCommandRouter({
+        attachmentService: new InboundAttachmentService(dataDirectory, (attachment, maxBytes) =>
+          downloader.download(attachment, maxBytes)),
         configStore: options.configStore,
         projectService: options.projectService,
         workerManager: gatewayWorkerManager,

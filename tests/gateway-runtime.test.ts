@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createCipheriv, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { ManagerRegistry } from "../src/registry/manager-registry.ts";
 import type { SessionIndexRecord, WorkerInstanceRecord } from "../src/registry/types.ts";
 import { ProjectService } from "../src/projects/project-service.ts";
 import type { PiCliInvocation } from "../src/runtime/pi-cli.ts";
+import { TEST_PNG } from "./fixtures/test-png.ts";
 
 const AUTHORIZED_USER_ID = "wx-runtime-test-user";
 
@@ -474,7 +475,7 @@ test("Gateway runtime 将已保存 UI route 恢复为后台, 不自动打开 Win
   }
 });
 
-test("Gateway runtime 通过 fake iLink 端到端路由并按入站 context 回复", { timeout: 15000 }, async () => {
+test("Gateway runtime 端到端接收四类附件，保留语音转写并清理临时文件", { timeout: 15000 }, async () => {
   const fixture = await createRuntimeFixture();
   const fakeCli = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi-session-manager.mjs");
   const sentMessages: Array<{
@@ -486,8 +487,22 @@ test("Gateway runtime 通过 fake iLink 端到端路由并按入站 context 回�
   const repliesSent = new Promise<void>((resolveSent) => {
     resolveReplies = resolveSent;
   });
+  const cdnRequests: string[] = [];
+  const cdnKey = Buffer.alloc(16, 31);
+  const cdnMedia = (id: string) => ({ encrypt_query_param: id, aes_key: cdnKey.toString("base64") });
   const fetcher: typeof fetch = async (input, init) => {
     const url = String(input);
+    if (url.startsWith("https://novac2c.cdn.weixin.qq.com/")) {
+      const parameter = new URL(url).searchParams.get("encrypted_query_param")!;
+      cdnRequests.push(parameter);
+      assert.equal(new Headers(init?.headers).has("authorization"), false);
+      if (parameter.startsWith("fake-expired-")) return new Response(null, { status: 404 });
+      if (["test-file", "test-audio", "test-video"].includes(parameter)) {
+        const cipher = createCipheriv("aes-128-ecb", cdnKey, null);
+        return new Response(Uint8Array.from(Buffer.concat([cipher.update(parameter), cipher.final()])));
+      }
+      return new Response(Uint8Array.from(TEST_PNG));
+    }
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     if (url.endsWith("/getconfig")) {
       return new Response(JSON.stringify({ ret: 0, typing_ticket: "fake-background-typing-ticket" }), {
@@ -510,7 +525,7 @@ test("Gateway runtime 通过 fake iLink 端到端路由并按入站 context 回�
         };
       }).msg;
       sentMessages.push(message);
-      if (sentMessages.length === 2) {
+      if (sentMessages.length === 6) {
         resolveReplies();
       }
       return new Response(JSON.stringify({ ret: 0 }), {
@@ -537,6 +552,34 @@ test("Gateway runtime 通过 fake iLink 端到端路由并按入站 context 回�
             message_type: 1,
             item_list: [{ type: 1, text_item: { text: "请检查 E2E 路由" } }],
           },
+          ...[
+            { id: 102, query: "fake-pure-image", text: undefined },
+            { id: 103, query: "fake-expired-image", text: undefined },
+            { id: 104, query: "fake-image-caption", text: "请看这个截图" },
+            { id: 105, query: "must-not-download", text: undefined },
+          ].map(({ id, query, text }) => ({
+            message_id: id,
+            from_user_id: id === 105 ? "unauthorized-user" : AUTHORIZED_USER_ID,
+            context_token: `runtime-context-${id}`,
+            message_type: 1,
+            item_list: [
+              { type: 2, image_item: { media: { encrypt_query_param: query } } },
+              ...(text ? [{ type: 1, text_item: { text } }] : []),
+              ...(id === 104 ? [{ type: 4, file_item: { file_name: "mixed.log", media: cdnMedia("test-file") } }] : []),
+            ],
+          })),
+          {
+            message_id: 106,
+            from_user_id: AUTHORIZED_USER_ID,
+            context_token: "runtime-context-106",
+            message_type: 1,
+            item_list: [
+              { type: 4, file_item: { file_name: "../notes.txt", media: cdnMedia("test-file") } },
+              { type: 3, voice_item: { text: "测试语音转写", encode_type: 6, media: cdnMedia("test-audio") } },
+              { type: 5, video_item: { media: cdnMedia("test-video") } },
+              { type: 3, voice_item: { text: "链接已过期仍可读的转写", media: cdnMedia("fake-expired-voice") } },
+            ],
+          },
         ],
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
@@ -558,11 +601,26 @@ test("Gateway runtime 通过 fake iLink 端到端路由并按入站 context 回�
       args: [fakeCli],
     }));
     await repliesSent;
-    assert.equal(sentMessages.length, 2);
+    assert.equal(sentMessages.length, 6);
     assert.equal(sentMessages[0].context_token, "runtime-context-new");
     assert.match(sentMessages[0].item_list[0].text_item.text, /\*\*已创建会话\*\*/);
     assert.equal(sentMessages[1].context_token, "runtime-context-prompt");
     assert.match(sentMessages[1].item_list[0].text_item.text, /测试回复: 请检查 E2E 路由/);
+    assert.equal(sentMessages[2].context_token, "runtime-context-102");
+    assert.match(sentMessages[2].item_list[0].text_item.text, /请查看这张图片。 \[收到 1 张 PNG\]/);
+    assert.equal(sentMessages[3].context_token, "runtime-context-103");
+    assert.match(sentMessages[3].item_list[0].text_item.text, /微信图片无法读取/);
+    assert.equal(sentMessages[4].context_token, "runtime-context-104");
+    assert.match(sentMessages[4].item_list[0].text_item.text, /请看这个截图 \[收到 1 张 PNG\].*file:mixed\.log:attachment-2\.log:test-file/);
+    assert.equal(sentMessages[5].context_token, "runtime-context-106");
+    const attachmentReply = sentMessages[5].item_list[0].text_item.text;
+    assert.match(attachmentReply, /部分微信附件未能下载.*语音 4/);
+    assert.match(attachmentReply, /file:notes\.txt:attachment-1\.txt:test-file/);
+    assert.match(attachmentReply, /voice:attachment-2\.silk:test-audio:测试语音转写/);
+    assert.match(attachmentReply, /video:attachment-3\.mp4:test-video/);
+    assert.match(attachmentReply, /voice:链接已过期仍可读的转写/);
+    assert.deepEqual(cdnRequests, ["fake-pure-image", "fake-expired-image", "fake-image-caption", "test-file",
+      "test-file", "test-audio", "test-video", "fake-expired-voice"]);
     assert.ok(sentMessages.every((message) => message.to_user_id === AUTHORIZED_USER_ID));
 
     await runtime.stop();
@@ -581,6 +639,10 @@ test("Gateway runtime 通过 fake iLink 端到端路由并按入站 context 回�
       readFile(join(queueDirectory, fileName), "utf8"),
     ));
     assert.equal(queueContents.join("\n").includes("runtime-context-"), false);
+    assert.equal(queueContents.join("\n").includes("fake-pure-image"), false);
+    assert.equal(queueContents.join("\n").includes(cdnKey.toString("base64")), false);
+    assert.deepEqual(await readdir(join(fixture.managerDirectory, "inbound-files")), []);
+    assert.equal(queueContents.join("\n").includes(TEST_PNG.toString("base64")), false);
     assert.equal((await readFile(join(fixture.managerDirectory, "events.jsonl"), "utf8"))
       .includes("runtime-context-"), false);
   } finally {

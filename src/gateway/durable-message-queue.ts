@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { GatewayLease } from "../registry/gateway-lease.ts";
-import type { IlinkReplyContext } from "./channel-types.ts";
+import type { IlinkAttachment, IlinkMediaReference, IlinkReplyContext } from "./channel-types.ts";
+import { isIlinkAttachments, isLegacyImageReferences } from "./wechat-ilink/media-reference.ts";
 
 export type QueueItemState =
   | "queued"
@@ -23,6 +24,7 @@ export interface DurableQueueItem {
   attempts: number;
   errorCode?: string;
   replyContext?: IlinkReplyContext;
+  attachments?: IlinkAttachment[];
 }
 
 export type QueueClaimResult =
@@ -54,6 +56,9 @@ interface EnqueueEvent {
   text: string;
   receivedAt: string;
   replyContext?: IlinkReplyContext;
+  attachments?: IlinkAttachment[];
+  /** Legacy events from the image-only Gateway. Never written by this version. */
+  imageRefs?: IlinkMediaReference[];
 }
 
 interface StateEvent {
@@ -154,6 +159,7 @@ export class DurableMessageQueue {
     text: string,
     maxPending: number,
     replyContext?: IlinkReplyContext,
+    attachments?: IlinkAttachment[],
   ): Promise<{ item: DurableQueueItem; duplicate: boolean }> {
     if (
       !routeId.trim() ||
@@ -172,6 +178,9 @@ export class DurableMessageQueue {
         "invalid_queue_transition",
         "routeId、messageId 不能为空且长度需在限制内, 消息正文也不能为空。",
       );
+    }
+    if (attachments !== undefined && !isIlinkAttachments(attachments)) {
+      throw new DurableQueueError("invalid_queue_transition", "微信附件引用无效或数量超限。");
     }
     if (text.length > 32000) {
       throw new DurableQueueError(
@@ -230,6 +239,7 @@ export class DurableMessageQueue {
         text,
         receivedAt: now,
         ...(replyContext ? { replyContext } : {}),
+        ...(attachments ? { attachments } : {}),
       };
       await this.appendEvent(routeId, event);
       return {
@@ -262,8 +272,9 @@ export class DurableMessageQueue {
     maxPending: number,
     processor: QueueProcessor,
     replyContext?: IlinkReplyContext,
+    attachments?: IlinkAttachment[],
   ): Promise<QueueDispatchResult> {
-    const { item, duplicate } = await this.enqueue(routeId, messageId, text, maxPending, replyContext);
+    const { item, duplicate } = await this.enqueue(routeId, messageId, text, maxPending, replyContext, attachments);
     if (duplicate && item.state !== "queued") {
       if (item.state === "processing" && !this.waiters.has(item.id)) {
         this.kickDrain(routeId, processor);
@@ -970,12 +981,16 @@ export class DurableMessageQueue {
           typeof event.messageId !== "string" ||
           typeof event.text !== "string" ||
           typeof event.receivedAt !== "string" ||
+          (event.attachments !== undefined && !isIlinkAttachments(event.attachments)) ||
+          (event.imageRefs !== undefined && (event.attachments !== undefined || !isLegacyImageReferences(event.imageRefs))) ||
           items.has(event.id)
         ) {
           throw new QueueCorruptionError("route queue 入队记录字段无效或 ID 重复。");
         }
+        const { imageRefs, ...current } = event;
         items.set(event.id, {
-          ...event,
+          ...current,
+          ...(imageRefs ? { attachments: imageRefs.map((media) => ({ kind: "image" as const, media })) } : {}),
           routeId,
           updatedAt: event.receivedAt,
           state: "queued",

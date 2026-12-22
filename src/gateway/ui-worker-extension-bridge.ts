@@ -17,10 +17,12 @@ import {
   readUiWorkerLaunchRecord,
 } from "./ui-worker-ipc.ts";
 import type { UiWorkerLaunchRecord, UiWorkerRegistration } from "./ui-worker-types.ts";
+import { detectsTextOnlyModel, IMAGES_SKIPPED_NOTICE, readStagedUiImages, TEXT_ONLY_MODEL_NOTICE, toPiImageContent } from "./inbound-images.ts";
 
 interface PendingUiPrompt {
   expectedText: string;
   remoteTurnStarted: boolean;
+  skippedImages?: boolean;
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
 }
@@ -224,7 +226,8 @@ export class UiWorkerExtensionBridge {
     if (pending?.remoteTurnStarted) {
       this.pendingPrompt = undefined;
       if (this.latestAssistantText) {
-        pending.resolve({ reply: this.latestAssistantText });
+        pending.resolve({ reply: pending.skippedImages
+          ? `${IMAGES_SKIPPED_NOTICE}\n\n${this.latestAssistantText}` : this.latestAssistantText });
       } else {
         pending.reject(new UiWorkerIpcError("worker_disconnected", "Pi turn settled, 但没有最终 assistant 文本。 "));
       }
@@ -388,8 +391,8 @@ export class UiWorkerExtensionBridge {
    * @returns Pi 最终输出或 shutdown acknowledgement。
    */
   private async handleGatewayRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
-    if (method === "prompt") {
-      return this.handlePrompt(params);
+    if (method === "prompt" || method === "prompt_images") {
+      return this.handlePrompt(params, method === "prompt_images");
     }
     if (method === "abort") {
       this.context?.abort();
@@ -419,7 +422,7 @@ export class UiWorkerExtensionBridge {
    * @param params Gateway prompt 参数。
    * @returns Pi agent settled 后的最终 assistant 文本。
    */
-  private async handlePrompt(params: Record<string, unknown>): Promise<unknown> {
+  private async handlePrompt(params: Record<string, unknown>, withImages: boolean): Promise<unknown> {
     if (!this.context || !this.pi || typeof params.message !== "string" || !params.message.trim()) {
       throw new UiWorkerIpcError("invalid_frame", "Gateway prompt 参数缺少文本正文。 ");
     }
@@ -427,21 +430,36 @@ export class UiWorkerExtensionBridge {
       throw new UiWorkerIpcError("worker_disconnected", "UI worker 已有一条尚未结算的 Gateway prompt。 ");
     }
     const pi = this.pi;
-    const agentWasIdle = this.context.isIdle();
+    const context = this.context;
+    const text = params.message;
+    let content: Parameters<ExtensionAPI["sendUserMessage"]>[0] = text;
+    const skippedImages = withImages && detectsTextOnlyModel(context.model);
+    if (skippedImages && params.allowTextFallback !== true) return { reply: TEXT_ONLY_MODEL_NOTICE };
+    if (withImages && !skippedImages) {
+      const sessionId = context.sessionManager.getSessionId();
+      try {
+        const images = await readStagedUiImages(this.managerDirectory, params.imageIds);
+        content = [{ type: "text", text }, ...images.map(toPiImageContent)];
+      } catch {
+        return { reply: "无法读取暂存的微信图片。请重新发送。" };
+      }
+      if (this.context !== context || context.sessionManager.getSessionId() !== sessionId || this.pendingPrompt) {
+        throw new UiWorkerIpcError("worker_disconnected", "读取图片期间 UI 会话已切换或正在处理其他消息。 ");
+      }
+    }
+    const agentWasIdle = context.isIdle();
     this.latestAssistantText = "";
     const response = new Promise<unknown>((resolveResponse, rejectResponse) => {
       this.pendingPrompt = {
-        expectedText: params.message as string,
+        expectedText: text,
         remoteTurnStarted: agentWasIdle,
+        skippedImages,
         resolve: resolveResponse,
         reject: rejectResponse,
       };
     });
     try {
-      pi.sendUserMessage(
-        params.message,
-        agentWasIdle ? undefined : { deliverAs: "followUp" },
-      );
+      pi.sendUserMessage(content, agentWasIdle ? undefined : { deliverAs: "followUp" });
     } catch (error) {
       const pending = this.pendingPrompt as PendingUiPrompt | undefined;
       this.pendingPrompt = undefined;

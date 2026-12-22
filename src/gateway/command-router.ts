@@ -3,7 +3,8 @@ import { open } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { ConfigurationStore } from "../config/store.ts";
 import type { ManagerConfiguration, RuntimeMode } from "../config/types.ts";
-import type { GatewayInboundMessage, IlinkReplyContext } from "./channel-types.ts";
+import type { GatewayInboundMessage, IlinkAttachment, IlinkReplyContext } from "./channel-types.ts";
+import type { InboundAttachmentService } from "./inbound-attachments.ts";
 import { ProjectService, ProjectServiceError } from "../projects/project-service.ts";
 import { parseProjectCommand, ProjectCommandParseError } from "../commands/project-command-parser.ts";
 import { parseGatewayCommand, GatewayCommandParseError } from "./command-parser.ts";
@@ -107,6 +108,7 @@ export class GatewayCommandRouter {
   private readonly notificationService?: NotificationService;
   private readonly uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
   private readonly longRunningNoticeMs: number;
+  private readonly attachmentService?: InboundAttachmentService;
 
   /**
    * 创建 Gateway 命令路由器。
@@ -125,6 +127,7 @@ export class GatewayCommandRouter {
     notificationService?: NotificationService;
     uiModeCapability?: () => Promise<import("../gateway/windows-terminal-launcher.ts").WindowsTerminalCapability>;
     longRunningNoticeMs?: number;
+    attachmentService?: InboundAttachmentService;
   }) {
     this.configStore = options.configStore;
     this.projectService = options.projectService;
@@ -137,6 +140,7 @@ export class GatewayCommandRouter {
     this.notificationService = options.notificationService;
     this.uiModeCapability = options.uiModeCapability;
     this.longRunningNoticeMs = options.longRunningNoticeMs ?? LONG_RUNNING_NOTICE_MS;
+    this.attachmentService = options.attachmentService;
     this.queue.setSkippedNotifier((routeId, item) =>
       this.notifySkippedItem(routeId, item),
     );
@@ -222,6 +226,7 @@ export class GatewayCommandRouter {
       config.runtime.maxQueuePerSession,
       this.createProcessor(routeId, config),
       message.replyContext,
+      command.kind === "prompt" ? message.attachments : undefined,
     );
     const normalized = toReceiveResult(result);
     if (this.replySink) {
@@ -296,6 +301,7 @@ export class GatewayCommandRouter {
       message.text,
       config.runtime.maxQueuePerSession,
       message.replyContext,
+      command.kind === "prompt" ? message.attachments : undefined,
     );
     this.queue.drainPending(routeId, this.createProcessor(routeId, config));
     return {
@@ -520,6 +526,7 @@ export class GatewayCommandRouter {
       config.runtime.maxQueuePerSession,
       this.createProcessor(routeId, config),
       target.replyContext,
+      target.attachments,
     );
     return {
       messageId: controlMessageId,
@@ -1047,7 +1054,7 @@ export class GatewayCommandRouter {
    * @param text prompt 正文。
    * @returns Pi assistant 回复。
    */
-  private async handlePrompt(routeId: string, text: string): Promise<string> {
+  private async handlePrompt(routeId: string, text: string, attachments?: IlinkAttachment[]): Promise<string> {
     const snapshot = await this.registry.readSnapshot();
     const binding = Object.hasOwn(snapshot.routes, routeId)
       ? snapshot.routes[routeId]
@@ -1067,7 +1074,12 @@ export class GatewayCommandRouter {
     if (!worker || worker.state === "stale" || worker.state === "stopping") {
       return "当前 route 没有可用的 Pi worker; 请使用 /resume <索引> 重连。";
     }
-    return this.workerManager.prompt(binding.sessionId, text, binding.workerInstanceId);
+    if (!attachments?.length) {
+      return this.workerManager.prompt(binding.sessionId, text, binding.workerInstanceId);
+    }
+    if (!this.attachmentService) return "当前 Gateway 未启用微信附件读取。";
+    return this.attachmentService.run(text, attachments, (prompt, media) =>
+      this.workerManager.prompt(binding.sessionId, prompt, binding.workerInstanceId, media));
   }
 
   /**
@@ -1206,7 +1218,7 @@ export class GatewayCommandRouter {
       }
       throw error;
     }
-    return this.processCommand(routeId, command, config);
+    return this.processCommand(routeId, command, config, item.attachments);
   }
 
   /**
@@ -1221,6 +1233,7 @@ export class GatewayCommandRouter {
     routeId: string,
     command: ReturnType<typeof parseGatewayCommand>,
     config: ManagerConfiguration,
+    attachments?: IlinkAttachment[],
   ): Promise<string> {
     try {
       switch (command.kind) {
@@ -1249,7 +1262,7 @@ export class GatewayCommandRouter {
         case "retry":
           return "`/retry` 需要由 queue 控制面直接处理, 不能作为普通 FIFO 消息执行。";
         case "prompt":
-          return await this.handlePrompt(routeId, command.text);
+          return await this.handlePrompt(routeId, command.text, attachments);
       }
     } catch (error) {
       if (

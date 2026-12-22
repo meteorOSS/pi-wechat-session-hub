@@ -4,6 +4,8 @@ import type { GatewayInboundMessage, IlinkGetUpdatesResponse, IlinkTextMessage }
 import { GatewayAuthorizationError } from "../command-router.ts";
 import { IlinkApiClient, IlinkApiError } from "./api-client.ts";
 import { IlinkCursorStore } from "./cursor-store.ts";
+import { DEFAULT_ATTACHMENT_PROMPT, MAX_INBOUND_ATTACHMENTS, readIlinkAttachment } from "./media-reference.ts";
+import { MAX_INBOUND_IMAGES } from "../inbound-images.ts";
 
 /**
  * Gateway 入站消息处理函数。
@@ -144,10 +146,21 @@ export class IlinkChannelAdapter extends EventEmitter {
       }
 
       const text = extractText(message);
-      const hasUnsupportedMedia = (message.item_list ?? []).some((item) =>
-        item.type !== undefined && item.type !== 1,
-      );
-      if (!text.trim()) {
+      const attachments: NonNullable<GatewayInboundMessage["attachments"]> = [];
+      let imageCount = 0;
+      let hasUnsupportedMedia = false;
+      for (const item of message.item_list ?? []) {
+        if (!item || item.type === undefined || item.type === 1) continue;
+        const attachment = readIlinkAttachment(item);
+        if (!attachment || attachments.length >= MAX_INBOUND_ATTACHMENTS ||
+            (attachment.kind === "image" && imageCount >= MAX_INBOUND_IMAGES)) {
+          hasUnsupportedMedia = true;
+          continue;
+        }
+        attachments.push(attachment);
+        if (attachment.kind === "image") imageCount += 1;
+      }
+      if (!text.trim() && attachments.length === 0) {
         if (hasUnsupportedMedia) {
           unsupported.push({
             message,
@@ -159,12 +172,15 @@ export class IlinkChannelAdapter extends EventEmitter {
         }
         continue;
       }
+      const prompt = text.trim() ? text : imageCount === 1 && attachments.length === 1
+        ? "请查看这张图片。" : DEFAULT_ATTACHMENT_PROMPT;
       const normalized: GatewayInboundMessage = {
         messageId,
         senderId: recipientId,
         text: hasUnsupportedMedia
-          ? `${text}\n[此消息包含附件, 当前版本尚未读取附件内容。]`
-          : text,
+          ? `${prompt}\n[此消息包含无法识别或超出数量限制的附件。]`
+          : prompt,
+        ...(attachments.length > 0 ? { attachments } : {}),
         replyContext: { recipientId, contextToken },
       };
       try {
@@ -182,7 +198,7 @@ export class IlinkChannelAdapter extends EventEmitter {
     await Promise.all(unsupported.map(({ message, context }) =>
       this.api.sendText(
         context.recipientId,
-        "当前版本只处理文本消息, 暂不读取该附件。",
+        "该消息没有可读取的附件信息，暂不读取该附件。可尝试将内容作为微信文件重新发送。",
         context.contextToken,
         stableUnsupportedReplyId(message),
       ),
@@ -289,7 +305,7 @@ export class IlinkChannelAdapter extends EventEmitter {
  */
 function extractText(message: IlinkTextMessage): string {
   return (message.item_list ?? [])
-    .filter((item) => item.type === 1 && typeof item.text_item?.text === "string")
+    .filter((item) => item?.type === 1 && typeof item.text_item?.text === "string")
     .map((item) => item.text_item?.text ?? "")
     .filter((text) => text.length > 0)
     .join("\n");
